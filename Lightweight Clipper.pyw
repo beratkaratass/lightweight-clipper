@@ -925,8 +925,10 @@ def save_cmd(c, lst, out):
 
 
 def newest_segments(length):
-    files = sorted(BUF.glob('buf*.ts'), key=lambda p: p.stat().st_mtime)
-    return files[-(math.ceil(length / SEG) + 1):]  # +1: the segment still being written
+    # only segments from the last `length` s: a capture that stalled leaves its old ring behind, which saved the same
+    # days-old footage on every hotkey press
+    files = sorted((p.stat().st_mtime, p) for p in BUF.glob('buf*.ts'))
+    return [p for t, p in files if t > time.time() - length - 2 * SEG][-(math.ceil(length / SEG) + 1):]  # +1: the segment still being written
 
 
 class App:
@@ -1317,14 +1319,21 @@ class App:
             if 'All apps' not in self.cfg['exclude']:  # the pipe must exist before ffmpeg tries to open it
                 self.audio = AppAudio(set(self.cfg['exclude']), lambda text: setattr(self, 'note', text))
                 self.audio.start()
-            with open(BUF / 'ffmpeg.log', 'w') as log:
-                try:
+            try:
+                with open(BUF / 'ffmpeg.log', 'w') as log:
                     self.proc = subprocess.Popen(record_cmd(self.cfg), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                                  stderr=log, creationflags=NOWIN)
-                except OSError:
-                    self.halt()
-                    self.note = f'ffmpeg not found ({FF})'
-                    return
+            except OSError as e:
+                self.halt()
+                if gen is not None and not isinstance(e, FileNotFoundError):
+                    # a restart that couldn't launch (Windows out of memory): giving up here left the app "on" with a
+                    # frozen buffer for days. Keep retrying like a capture that died.
+                    self.note = f'Screen capture interrupted, retrying · {e}'
+                    threading.Timer(5, self.start, kwargs={'gen': self.gen}).start()
+                else:
+                    self.retrying = False  # off for real: the UI says so and saves don't pick up the old ring
+                    self.note = f'ffmpeg not found ({FF})' if isinstance(e, FileNotFoundError) else f"Can't start capture: {e}"
+                return
             self.started, self.retrying, self.note = time.time(), False, 'state'
             threading.Thread(target=self.supervise, args=(self.proc, self.gen), daemon=True).start()
 
@@ -1376,7 +1385,7 @@ class App:
     def save_clip(self):
         files = newest_segments(self.cfg['length'])
         if not (self.proc or self.retrying) or not files:  # while retrying, what came before the interruption still saves
-            self.note = 'Capture is off, nothing to save'
+            self.note = f"Nothing recorded in the last {self.cfg['length']}s" if self.proc or self.retrying else 'Capture is off, nothing to save'
             return winsound.MessageBeep(winsound.MB_ICONHAND)
         # chime now: the clip is these segments, and writing a long one out takes 10-20 s in a game
         threading.Thread(target=winsound.PlaySound, args=(CHIME, winsound.SND_MEMORY), daemon=True).start()
@@ -1467,6 +1476,17 @@ if __name__ == '__main__':
         subprocess.run = real
         mixed = array('f', mix([array('f', [.25, -.5]).tobytes(), array('f', [.5, .25]).tobytes()]))
         assert list(mixed) == [.75, -.25], 'mix sums samples'
+        import tempfile
+        BUF = Path(tempfile.mkdtemp())
+        for i, age in enumerate([3 * 86400, 3 * 86400, 5, 3, 1]):  # a ring frozen 3 days ago, then fresh segments
+            f = BUF / f'buf{i:03d}.ts'
+            f.touch()
+            os.utime(f, (time.time() - age,) * 2)
+        assert [p.name for p in newest_segments(60)] == ['buf002.ts', 'buf003.ts', 'buf004.ts'], 'old ring never saved'
+        assert [p.name for p in newest_segments(2)] == ['buf003.ts', 'buf004.ts'], 'still capped by length'
+        for i in (2, 3, 4): (BUF / f'buf{i:03d}.ts').unlink()
+        assert newest_segments(60) == [], 'only a stale ring: nothing to save'
+        shutil.rmtree(BUF)
         sys.exit(print('ok'))
     mutex = k32.CreateMutexW(None, False, 'LightweightClipper.single')  # a 2nd copy would wipe the 1st one's buffer
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS: surface the running window instead (even from the tray)
